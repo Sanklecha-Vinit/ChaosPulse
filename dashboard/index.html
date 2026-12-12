@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChaosPulse Observability Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-alt: #1e293b;
+      --border: #273549;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #c084fc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      background: rgba(17, 24, 39, 0.95);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .topbar h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pulse-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+      display: inline-block;
+    }
+    .topbar-meta {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .btn {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #082f49;
+      border-color: transparent;
+    }
+    .btn-danger {
+      background: rgba(248, 113, 113, 0.16);
+      color: var(--red);
+      border-color: rgba(248, 113, 113, 0.35);
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi-label {
+      color: var(--muted);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .kpi-value {
+      font-size: 1.75rem;
+      font-weight: 700;
+      margin-top: 6px;
+    }
+    .kpi-sub {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.1fr 1.4fr;
+      gap: 18px;
+    }
+    @media (max-width: 900px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+    h2 {
+      margin: 0 0 14px 0;
+      font-size: 1.05rem;
+      color: #e2e8f0;
+    }
+    .control-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    input[type="number"] {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .checkbox-row {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      padding-top: 22px;
+      color: var(--text);
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .fault-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .bar-row {
+      display: grid;
+      grid-template-columns: 130px 1fr 56px;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.85rem;
+    }
+    .bar-track {
+      height: 10px;
+      background: var(--panel-alt);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+    .badge-ok { background: rgba(74, 222, 128, 0.16); color: var(--green); }
+    .badge-warn { background: rgba(251, 191, 36, 0.16); color: var(--amber); }
+    .badge-err { background: rgba(248, 113, 113, 0.16); color: var(--red); }
+    .badge-drift { background: rgba(192, 132, 252, 0.18); color: var(--purple); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+    }
+    .table-wrap {
+      max-height: 300px;
+      overflow: auto;
+    }
+    .report-item {
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      border-radius: 10px;
+      padding: 14px;
+      margin-top: 12px;
+    }
+    .report-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .selector-pair {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 0.85rem;
+      margin: 8px 0;
+    }
+    code {
+      background: rgba(15, 23, 42, 0.85);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.82rem;
+    }
+    .diff-box {
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      margin-top: 8px;
+    }
+    .diff-add { color: #4ade80; display: block; }
+    .diff-del { color: #f87171; display: block; }
+    .diff-hdr { color: #38bdf8; display: block; }
+    .diff-ctx { color: #cbd5e1; display: block; }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <h1><span class="pulse-dot"></span> ChaosPulse Live Observability</h1>
+    <div class="topbar-meta">
+      <span id="last-updated">Syncing...</span>
+      <button class="btn" id="refresh-btn" type="button">Refresh Now</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">Total Requests</div>
+        <div class="kpi-value" id="kpi-total">0</div>
+        <div class="kpi-sub" id="kpi-status-summary">Waiting for traffic</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Injected Faults</div>
+        <div class="kpi-value" id="kpi-faults">0</div>
+        <div class="kpi-sub" id="kpi-fault-rate">0.0% fault rate</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">p50 Latency</div>
+        <div class="kpi-value" id="kpi-p50">0 ms</div>
+        <div class="kpi-sub" id="kpi-avg">avg 0 ms</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">p95 Latency</div>
+        <div class="kpi-value" id="kpi-p95">0 ms</div>
+        <div class="kpi-sub" id="kpi-max">max 0 ms</div>
+      </div>
+    </section>
+
+    <section class="two-col">
+      <div class="card">
+        <h2>Runtime Chaos Config (<code>/chaos/config</code>)</h2>
+        <div class="control-grid">
+          <label>
+            Latency (ms)
+            <input id="cfg-latency" type="number" min="0" step="50" value="0" />
+          </label>
+          <label>
+            Error Rate (0.0 - 1.0)
+            <input id="cfg-error-rate" type="number" min="0" max="1" step="0.1" value="0" />
+          </label>
+          <label class="checkbox-row">
+            <input id="cfg-corrupt-schema" type="checkbox" />
+            Corrupt Schema
+          </label>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="apply-chaos-btn" type="button">Apply Rules</button>
+          <button class="btn btn-danger" id="reset-chaos-btn" type="button">Reset Chaos</button>
+          <span class="muted" id="cfg-status"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Injected Fault Breakdown</h2>
+        <div class="fault-bars" id="fault-bars">
+          <div class="bar-row">
+            <span>Latency</span>
+            <div class="bar-track"><div class="bar-fill" id="bar-latency" style="width:0%"></div></div>
+            <span id="cnt-latency">0</span>
+          </div>
+          <div class="bar-row">
+            <span>HTTP 503</span>
+            <div class="bar-track"><div class="bar-fill" id="bar-503" style="width:0%; background:#f87171"></div></div>
+            <span id="cnt-503">0</span>
+          </div>
+          <div class="bar-row">
+            <span>HTTP 429</span>
+            <div class="bar-track"><div class="bar-fill" id="bar-429" style="width:0%; background:#fbbf24"></div></div>
+            <span id="cnt-429">0</span>
+          </div>
+          <div class="bar-row">
+            <span>Corrupt Schema</span>
+            <div class="bar-track"><div class="bar-fill" id="bar-schema" style="width:0%; background:#c084fc"></div></div>
+            <span id="cnt-schema">0</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>AI Root-Cause &amp; Self-Healing Report (<code>/chaos/report</code>)</h2>
+      <div id="healer-report-container" class="muted">Loading healer analysis...</div>
+    </section>
+
+    <section class="card">
+      <h2>Recent Proxied Requests (Latest 50)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Method</th>
+              <th>Path</th>
+              <th>Status</th>
+              <th>Injected Fault</th>
+              <th>Latency</th>
+            </tr>
+          </thead>
+          <tbody id="recent-requests-body">
+            <tr><td colspan="6" class="muted">No proxied requests recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const cfgLatency = document.getElementById("cfg-latency");
+      const cfgErrorRate = document.getElementById("cfg-error-rate");
+      const cfgCorrupt = document.getElementById("cfg-corrupt-schema");
+      const cfgStatus = document.getElementById("cfg-status");
+      let configDirty = false;
+
+      [cfgLatency, cfgErrorRate, cfgCorrupt].forEach((el) => {
+        el.addEventListener("input", () => { configDirty = true; });
+        el.addEventListener("change", () => { configDirty = true; });
+      });
+
+      function escapeHtml(value) {
+        return String(value)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function formatDiff(diffText) {
+        if (!diffText) return "";
+        return diffText
+          .split("\n")
+          .map((line) => {
+            const esc = escapeHtml(line);
+            if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) {
+              return `<span class="diff-hdr">${esc}</span>`;
+            }
+            if (line.startsWith("+")) {
+              return `<span class="diff-add">${esc}</span>`;
+            }
+            if (line.startsWith("-")) {
+              return `<span class="diff-del">${esc}</span>`;
+            }
+            return `<span class="diff-ctx">${esc}</span>`;
+          })
+          .join("");
+      }
+
+      function statusBadge(code) {
+        if (code >= 500) return `<span class="badge badge-err">${code}</span>`;
+        if (code === 429 || code >= 400) return `<span class="badge badge-warn">${code}</span>`;
+        return `<span class="badge badge-ok">${code}</span>`;
+      }
+
+      async function fetchMetrics() {
+        const res = await fetch("/chaos/metrics");
+        if (!res.ok) return;
+        const data = await res.json();
+
+        const total = data.total_requests || 0;
+        const faults = data.fault_counts || {};
+        const lat = data.latency_ms || {};
+        const injectedTotal = faults.total_injected || 0;
+        const faultPct = total > 0 ? ((injectedTotal / total) * 100).toFixed(1) : "0.0";
+
+        document.getElementById("kpi-total").textContent = total;
+        document.getElementById("kpi-faults").textContent = injectedTotal;
+        document.getElementById("kpi-fault-rate").textContent = `${faultPct}% of requests`;
+        document.getElementById("kpi-p50").textContent = `${lat.p50 ?? 0} ms`;
+        document.getElementById("kpi-p95").textContent = `${lat.p95 ?? 0} ms`;
+        document.getElementById("kpi-avg").textContent = `avg ${lat.avg ?? 0} ms`;
+        document.getElementById("kpi-max").textContent = `max ${lat.max ?? 0} ms`;
+
+        const statusEntries = Object.entries(data.status_counts || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(" | ");
+        document.getElementById("kpi-status-summary").textContent = statusEntries || "No status codes yet";
+
+        const maxBar = Math.max(1, total);
+        const setBar = (barId, cntId, count) => {
+          const val = count || 0;
+          document.getElementById(cntId).textContent = val;
+          document.getElementById(barId).style.width = `${Math.min(100, Math.round((val / maxBar) * 100))}%`;
+        };
+        setBar("bar-latency", "cnt-latency", faults.latency);
+        setBar("bar-503", "cnt-503", faults.http_503);
+        setBar("bar-429", "cnt-429", faults.http_429);
+        setBar("bar-schema", "cnt-schema", faults.corrupt_schema);
+
+        if (!configDirty && data.current_config) {
+          cfgLatency.value = data.current_config.latency_ms ?? 0;
+          cfgErrorRate.value = data.current_config.error_rate ?? 0;
+          cfgCorrupt.checked = Boolean(data.current_config.corrupt_schema);
+        }
+
+        const tbody = document.getElementById("recent-requests-body");
+        const recent = data.recent_requests || [];
+        if (recent.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="muted">No proxied requests recorded yet.</td></tr>';
+        } else {
+          tbody.innerHTML = recent
+            .map((row) => {
+              const shortTime = (row.timestamp || "").split("T")[1]?.slice(0, 12) || row.timestamp;
+              const faultBadge =
+                row.injected_fault && row.injected_fault !== "none"
+                  ? `<span class="badge badge-warn">${escapeHtml(row.injected_fault)}</span>`
+                  : `<span class="muted">none</span>`;
+              return `
+                <tr>
+                  <td>${escapeHtml(shortTime)}</td>
+                  <td><code>${escapeHtml(row.method)}</code></td>
+                  <td><code>${escapeHtml(row.path)}</code></td>
+                  <td>${statusBadge(row.status_code)}</td>
+                  <td>${faultBadge}</td>
+                  <td>${Number(row.latency_ms).toFixed(2)} ms</td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
+      }
+
+      async function fetchReport() {
+        const res = await fetch("/chaos/report");
+        if (!res.ok) return;
+        const report = await res.json();
+        const container = document.getElementById("healer-report-container");
+        const analyses = report.analyses || [];
+
+        if (analyses.length === 0) {
+          container.innerHTML =
+            '<span class="muted">No failure artifacts analyzed yet. Run <code>python healer/root_cause_agent.py</code> after a test failure.</span>';
+          return;
+        }
+
+        container.innerHTML = analyses
+          .slice(0, 5)
+          .map((item) => {
+            const isDrift = item.classification === "UI Selector Drift";
+            const badgeClass = isDrift ? "badge-drift" : "badge-err";
+            const selectorInfo = isDrift
+              ? `<div class="selector-pair">
+                   <span>Broken: <code>${escapeHtml(item.broken_selector || "N/A")}</code></span>
+                   <span>Suggested: <code>${escapeHtml(item.suggested_selector || "N/A")}</code></span>
+                   <span>Confidence: <strong>${Math.round((item.confidence || 0) * 100)}%</strong></span>
+                 </div>`
+              : "";
+            const diffHtml = item.unified_diff
+              ? `<div class="diff-box">${formatDiff(item.unified_diff)}</div>`
+              : "";
+            return `
+              <div class="report-item">
+                <div class="report-header">
+                  <strong>${escapeHtml(item.test_name || item.failure_id)}</strong>
+                  <span>
+                    <span class="badge ${badgeClass}">${escapeHtml(item.classification)}</span>
+                    <span class="badge badge-ok">${escapeHtml(item.engine || "deterministic")}</span>
+                  </span>
+                </div>
+                <div>${escapeHtml(item.root_cause || "")}</div>
+                ${selectorInfo}
+                <div class="muted" style="font-size:0.82rem; margin-top:4px;">
+                  Recommended action: ${escapeHtml(item.recommended_action || "")}
+                </div>
+                ${diffHtml}
+              </div>
+            `;
+          })
+          .join("");
+      }
+
+      async function refreshAll() {
+        await Promise.all([fetchMetrics(), fetchReport()]);
+        document.getElementById("last-updated").textContent =
+          `Updated ${new Date().toLocaleTimeString()}`;
+      }
+
+      document.getElementById("apply-chaos-btn").addEventListener("click", async () => {
+        const payload = {
+          latency_ms: Math.max(0, parseInt(cfgLatency.value || "0", 10)),
+          error_rate: Math.min(1, Math.max(0, parseFloat(cfgErrorRate.value || "0"))),
+          corrupt_schema: cfgCorrupt.checked,
+        };
+        const res = await fetch("/chaos/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.ok) {
+          configDirty = false;
+          cfgStatus.textContent = "Applied.";
+          refreshAll();
+        }
+      });
+
+      document.getElementById("reset-chaos-btn").addEventListener("click", async () => {
+        const res = await fetch("/chaos/reset", { method: "POST" });
+        if (res.ok) {
+          configDirty = false;
+          cfgStatus.textContent = "Reset to clean state.";
+          refreshAll();
+        }
+      });
+
+      document.getElementById("refresh-btn").addEventListener("click", refreshAll);
+
+      refreshAll();
+      setInterval(refreshAll, 2000);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+services:
+  target_app:
+    build: .
+    container_name: chaospulse-target
+    command: ["uvicorn", "target_app.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  proxy:
+    build: .
+    container_name: chaospulse-proxy
+    command: ["uvicorn", "proxy.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      - TARGET_URL=http://target_app:8001
+      - METRICS_DB_PATH=/app/artifacts/chaos_metrics.db
+      - HEALER_REPORT_PATH=/app/artifacts/healer_report.json
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./artifacts:/app/artifacts
+    depends_on:
+      target_app:
+        condition: service_healthy

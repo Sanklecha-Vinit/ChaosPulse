@@ -1,0 +1,63 @@
+name: ChaosPulse CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  resilience-and-self-heal:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Start target_app and proxy services
+        run: |
+          mkdir -p artifacts
+          uvicorn target_app.app:app --host 127.0.0.1 --port 8001 > artifacts/target_app.log 2>&1 &
+          uvicorn proxy.main:app --host 127.0.0.1 --port 8000 > artifacts/proxy.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8001/api/health > /dev/null && curl -sf http://127.0.0.1:8000/chaos/config > /dev/null; then
+              echo "Services ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Services failed to start"
+          exit 1
+
+      - name: Run full test suite (normal mode)
+        run: pytest -v
+
+      - name: Run broken selector simulation and self-healing demo
+        run: |
+          set +e
+          SIMULATE_BROKEN_SELECTOR=1 pytest tests/test_ui_resilience.py -k test_search_and_filter_products -v
+          test_exit=$?
+          set -e
+          if [ "$test_exit" -eq 0 ]; then
+            echo "Expected broken selector test to fail"
+            exit 1
+          fi
+          python healer/root_cause_agent.py
+          ls -la artifacts/patches/
+
+      - name: Upload ChaosPulse artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaospulse-artifacts
+          path: artifacts/
