@@ -1,4 +1,4 @@
-"""PyTest fixtures and failure artifact capture hooks for ChaosPulse."""
+"""PyTest fixtures, multi-browser Playwright parametrization, and failure artifact hooks."""
 
 from __future__ import annotations
 
@@ -14,22 +14,48 @@ import pytest
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ARTIFACTS_FAILURES_DIR = REPO_ROOT / "artifacts" / "failures"
+
+
+def _get_failures_dir() -> Path:
+    return Path(
+        os.getenv("CHAOSPULSE_FAILURES_DIR", str(REPO_ROOT / "artifacts" / "failures"))
+    )
 
 
 def _get_proxy_url() -> str:
     return os.getenv("PROXY_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
-def _reset_proxy_chaos(proxy_url: str) -> None:
+def _get_target_url() -> str:
+    return os.getenv("TARGET_URL", "http://127.0.0.1:8001").rstrip("/")
+
+
+def _reset_services(proxy_url: str, target_url: str) -> None:
     try:
-        requests.post(
-            f"{proxy_url}/chaos/config",
-            json={"latency_ms": 0, "error_rate": 0.0, "corrupt_schema": False},
-            timeout=2,
-        )
+        requests.post(f"{proxy_url}/chaos/reset", timeout=2)
     except requests.RequestException:
         pass
+    try:
+        requests.post(f"{target_url}/api/testing/reset", timeout=2)
+    except requests.RequestException:
+        pass
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--browser",
+        action="append",
+        default=[],
+        choices=["chromium", "firefox", "webkit"],
+        help="Playwright browser engine(s) to run UI tests against (repeatable).",
+    )
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "browser_name" in metafunc.fixturenames:
+        selected = metafunc.config.getoption("--browser") or ["chromium"]
+        unique = list(dict.fromkeys(selected))
+        metafunc.parametrize("browser_name", unique, scope="session")
 
 
 @pytest.fixture(scope="session")
@@ -39,35 +65,51 @@ def proxy_url() -> str:
 
 @pytest.fixture(scope="session")
 def target_url() -> str:
-    return os.getenv("TARGET_URL", "http://127.0.0.1:8001").rstrip("/")
+    return _get_target_url()
 
 
 @pytest.fixture(autouse=True)
-def reset_chaos(proxy_url: str) -> Generator[None, None, None]:
-    """Ensure clean chaos config before and after each test."""
-    _reset_proxy_chaos(proxy_url)
+def reset_chaos(proxy_url: str, target_url: str) -> Generator[None, None, None]:
+    """Ensure clean proxy chaos rules and target inventory before and after each test."""
+    _reset_services(proxy_url, target_url)
     yield
-    _reset_proxy_chaos(proxy_url)
+    _reset_services(proxy_url, target_url)
 
 
 @pytest.fixture(scope="session")
-def browser() -> Generator[Browser, None, None]:
-    """Session-wide headless Chromium instance."""
+def _playwright_browser_pool() -> Generator[dict[str, Browser], None, None]:
+    """Lazily launch requested Playwright browser engines and close them at teardown."""
     pw = sync_playwright().start()
-    launched = pw.chromium.launch(headless=True)
+    pool: dict[str, Browser] = {}
+
+    def _get_or_launch(name: str) -> Browser:
+        if name not in pool:
+            launcher = getattr(pw, name)
+            pool[name] = launcher.launch(headless=True)
+        return pool[name]
+
+    pool_wrapper = {"_get": _get_or_launch, "_instances": pool}
     try:
-        yield launched
+        yield pool_wrapper  # type: ignore[misc]
     finally:
-        launched.close()
+        for browser_inst in pool.values():
+            try:
+                browser_inst.close()
+            except Exception:
+                pass
         pw.stop()
 
 
 @pytest.fixture()
-def page(browser: Browser) -> Generator[Page, None, None]:
+def page(
+    browser_name: str,
+    _playwright_browser_pool: dict,
+) -> Generator[Page, None, None]:
     """Isolated browser context and page per UI test with response tracking."""
+    browser: Browser = _playwright_browser_pool["_get"](browser_name)
     context = browser.new_context(viewport={"width": 1280, "height": 800})
     pg = context.new_page()
-    pg.set_default_timeout(5000)
+    pg.set_default_timeout(8000)
     responses: list[dict] = []
 
     def _on_response(resp) -> None:
@@ -98,9 +140,10 @@ def pytest_runtest_makereport(item, call):
     if rep.when != "call" or not rep.failed:
         return
 
+    failures_dir = _get_failures_dir()
     sanitized_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", item.name).strip("_")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")[:19]
-    failure_dir = ARTIFACTS_FAILURES_DIR / f"{sanitized_name}_{stamp}"
+    failure_dir = failures_dir / f"{sanitized_name}_{stamp}"
     failure_dir.mkdir(parents=True, exist_ok=True)
 
     traceback_text = rep.longreprtext or str(rep.longrepr or "")
@@ -136,10 +179,12 @@ def pytest_runtest_makereport(item, call):
         except Exception:
             pass
 
+    browser_used = item.funcargs.get("browser_name")
     meta = {
         "test_name": item.name,
         "nodeid": item.nodeid,
         "test_file": rel_test_file,
+        "browser_name": browser_used,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "exception_type": exc_type,
         "exception_message": exc_msg,

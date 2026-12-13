@@ -13,12 +13,12 @@ import random
 import sqlite3
 import threading
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGET_URL = os.getenv("TARGET_URL", "http://127.0.0.1:8001").rstrip("/")
@@ -29,6 +29,8 @@ HEALER_REPORT_PATH = Path(
     os.getenv("HEALER_REPORT_PATH", str(REPO_ROOT / "artifacts" / "healer_report.json"))
 )
 DASHBOARD_PATH = REPO_ROOT / "dashboard" / "index.html"
+
+ALLOWED_ERROR_STATUSES = {429, 500, 502, 503}
 
 HOP_BY_HOP_REQUEST_HEADERS = {
     "host",
@@ -58,25 +60,60 @@ HOP_BY_HOP_RESPONSE_HEADERS = {
 class ChaosConfig(BaseModel):
     """Runtime fault-injection rules."""
 
-    latency_ms: int = Field(default=0, ge=0, description="Artificial delay in milliseconds")
+    latency_ms: int = Field(default=0, ge=0, description="Base artificial delay in milliseconds")
+    latency_jitter_ms: int = Field(
+        default=0,
+        ge=0,
+        description="Optional symmetric +/- jitter around latency_ms",
+    )
     error_rate: float = Field(
         default=0.0,
         ge=0.0,
         le=1.0,
-        description="Probability (0.0-1.0) of returning HTTP 503/429",
+        description="Probability (0.0-1.0) of injecting an HTTP error response",
+    )
+    error_status: Optional[int] = Field(
+        default=None,
+        description="Specific HTTP status code to inject (429, 500, 502, 503) or null for random 503/429",
     )
     corrupt_schema: bool = Field(
         default=False,
-        description="Drop a required JSON field to test contract validation",
+        description="Mutate JSON responses to trigger contract validation failures",
     )
+    corrupt_mode: Literal["drop_field", "wrong_type"] = Field(
+        default="drop_field",
+        description="How corrupt_schema mutates payloads: drop_field or wrong_type",
+    )
+    target_path_prefix: Optional[str] = Field(
+        default=None,
+        description="Optional path prefix filter (e.g. '/api/cart') scoping fault injection",
+    )
+
+    @field_validator("error_status")
+    @classmethod
+    def validate_error_status(cls, value: Optional[int]) -> Optional[int]:
+        if value is not None and value not in ALLOWED_ERROR_STATUSES:
+            raise ValueError(f"error_status must be one of {sorted(ALLOWED_ERROR_STATUSES)}")
+        return value
 
 
 class ChaosConfigUpdate(BaseModel):
     """Partial or full update payload for chaos configuration."""
 
     latency_ms: Optional[int] = Field(default=None, ge=0)
+    latency_jitter_ms: Optional[int] = Field(default=None, ge=0)
     error_rate: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    error_status: Optional[int] = Field(default=None)
     corrupt_schema: Optional[bool] = Field(default=None)
+    corrupt_mode: Optional[Literal["drop_field", "wrong_type"]] = Field(default=None)
+    target_path_prefix: Optional[str] = Field(default=None)
+
+    @field_validator("error_status")
+    @classmethod
+    def validate_error_status(cls, value: Optional[int]) -> Optional[int]:
+        if value is not None and value not in ALLOWED_ERROR_STATUSES:
+            raise ValueError(f"error_status must be one of {sorted(ALLOWED_ERROR_STATUSES)}")
+        return value
 
 
 _config_lock = threading.Lock()
@@ -87,8 +124,9 @@ _db_lock = threading.Lock()
 def _init_db() -> None:
     METRICS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _db_lock:
-        conn = sqlite3.connect(METRICS_DB_PATH)
+        conn = sqlite3.connect(METRICS_DB_PATH, timeout=30.0)
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS request_metrics (
@@ -116,7 +154,7 @@ def _record_metric(
 ) -> None:
     timestamp = datetime.now(timezone.utc).isoformat()
     with _db_lock:
-        conn = sqlite3.connect(METRICS_DB_PATH)
+        conn = sqlite3.connect(METRICS_DB_PATH, timeout=30.0)
         try:
             conn.execute(
                 """
@@ -145,28 +183,33 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return round(interpolated, 2)
 
 
-def _corrupt_json_payload(payload: object) -> object:
-    """Drop a required field from JSON responses to simulate schema drift."""
+def _corrupt_json_payload(payload: object, mode: str = "drop_field") -> object:
+    """Mutate JSON responses to simulate missing fields or wrong field types."""
     if isinstance(payload, list):
-        mutated = []
-        for item in payload:
-            if isinstance(item, dict):
-                copy_item = dict(item)
-                if "price" in copy_item:
-                    copy_item.pop("price")
-                elif copy_item:
-                    copy_item.pop(next(iter(copy_item)))
-                mutated.append(copy_item)
-            else:
-                mutated.append(item)
-        return mutated
+        return [_corrupt_json_payload(item, mode=mode) for item in payload]
 
     if isinstance(payload, dict):
         copy_payload = dict(payload)
         if isinstance(copy_payload.get("products"), list):
-            copy_payload["products"] = _corrupt_json_payload(copy_payload["products"])
+            copy_payload["products"] = _corrupt_json_payload(copy_payload["products"], mode=mode)
             return copy_payload
-        for key in ("price", "status", "name", "id"):
+
+        if mode == "wrong_type":
+            if "price" in copy_payload:
+                copy_payload["price"] = "CORRUPT_PRICE"
+                return copy_payload
+            if "total_amount" in copy_payload:
+                copy_payload["total_amount"] = "CORRUPT_TOTAL"
+                return copy_payload
+            if "product_count" in copy_payload:
+                copy_payload["product_count"] = "CORRUPT_COUNT"
+                return copy_payload
+            if copy_payload:
+                first_key = next(iter(copy_payload))
+                copy_payload[first_key] = 99999 if isinstance(copy_payload[first_key], str) else "CORRUPT"
+                return copy_payload
+
+        for key in ("price", "order_id", "status", "name", "id"):
             if key in copy_payload:
                 copy_payload.pop(key)
                 return copy_payload
@@ -182,6 +225,13 @@ def _get_config_snapshot() -> ChaosConfig:
         return _chaos_config.model_copy()
 
 
+def _path_matches_chaos(cfg: ChaosConfig, target_path: str) -> bool:
+    prefix = (cfg.target_path_prefix or "").strip()
+    if not prefix:
+        return True
+    return target_path.startswith(prefix)
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     _init_db()
@@ -192,7 +242,7 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(
     title="ChaosPulse Fault-Injection Proxy",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -209,8 +259,11 @@ def update_chaos_config(update: ChaosConfigUpdate) -> dict:
     global _chaos_config
     with _config_lock:
         current = _chaos_config.model_dump()
-        changes = update.model_dump(exclude_none=True)
-        current.update(changes)
+        for field_name in update.model_fields_set:
+            value = getattr(update, field_name)
+            if value is None and field_name not in {"error_status", "target_path_prefix"}:
+                continue
+            current[field_name] = value
         _chaos_config = ChaosConfig(**current)
         return _chaos_config.model_dump()
 
@@ -224,12 +277,26 @@ def reset_chaos_config() -> dict:
         return _chaos_config.model_dump()
 
 
+@app.post("/chaos/metrics/reset")
+def reset_chaos_metrics() -> dict:
+    """Clear stored proxy metrics in SQLite for deterministic measurement tests."""
+    _init_db()
+    with _db_lock:
+        conn = sqlite3.connect(METRICS_DB_PATH, timeout=30.0)
+        try:
+            conn.execute("DELETE FROM request_metrics")
+            conn.commit()
+        finally:
+            conn.close()
+    return {"status": "metrics_reset"}
+
+
 @app.get("/chaos/metrics")
 def get_chaos_metrics() -> dict:
     """Return aggregated request, fault, and latency metrics from SQLite."""
     _init_db()
     with _db_lock:
-        conn = sqlite3.connect(METRICS_DB_PATH)
+        conn = sqlite3.connect(METRICS_DB_PATH, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -247,6 +314,8 @@ def get_chaos_metrics() -> dict:
     fault_counts = {
         "total_injected": 0,
         "latency": 0,
+        "http_500": 0,
+        "http_502": 0,
         "http_503": 0,
         "http_429": 0,
         "corrupt_schema": 0,
@@ -266,11 +335,9 @@ def get_chaos_metrics() -> dict:
             for token in tokens:
                 if token.startswith("latency"):
                     fault_counts["latency"] += 1
-                elif token == "http_503":
-                    fault_counts["http_503"] += 1
-                elif token == "http_429":
-                    fault_counts["http_429"] += 1
-                elif token == "corrupt_schema":
+                elif token in {"http_500", "http_502", "http_503", "http_429"}:
+                    fault_counts[token] += 1
+                elif token.startswith("corrupt_schema"):
                     fault_counts["corrupt_schema"] += 1
 
         if idx < 50:
@@ -340,14 +407,22 @@ def get_dashboard() -> HTMLResponse:
 async def _forward_request(request: Request, target_path: str) -> Response:
     start_time = time.perf_counter()
     cfg = _get_config_snapshot()
+    chaos_active = _path_matches_chaos(cfg, target_path)
     injected_faults: list[str] = []
 
-    if cfg.latency_ms > 0:
-        await asyncio.sleep(cfg.latency_ms / 1000.0)
-        injected_faults.append(f"latency:{cfg.latency_ms}ms")
+    if chaos_active and (cfg.latency_ms > 0 or cfg.latency_jitter_ms > 0):
+        jitter = (
+            random.randint(-cfg.latency_jitter_ms, cfg.latency_jitter_ms)
+            if cfg.latency_jitter_ms > 0
+            else 0
+        )
+        delay_ms = max(0, cfg.latency_ms + jitter)
+        if delay_ms > 0:
+            await asyncio.sleep(delay_ms / 1000.0)
+        injected_faults.append(f"latency:{delay_ms}ms")
 
-    if cfg.error_rate > 0.0 and random.random() < cfg.error_rate:
-        injected_status = random.choice([503, 429])
+    if chaos_active and cfg.error_rate > 0.0 and random.random() < cfg.error_rate:
+        injected_status = cfg.error_status if cfg.error_status is not None else random.choice([503, 429])
         injected_faults.append(f"http_{injected_status}")
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         fault_header = ",".join(injected_faults)
@@ -400,12 +475,12 @@ async def _forward_request(request: Request, target_path: str) -> Response:
 
     resp_content = upstream_response.content
     content_type = upstream_response.headers.get("content-type", "")
-    if cfg.corrupt_schema and "application/json" in content_type.lower():
+    if chaos_active and cfg.corrupt_schema and "application/json" in content_type.lower():
         try:
             parsed = json.loads(resp_content.decode("utf-8"))
-            corrupted = _corrupt_json_payload(parsed)
+            corrupted = _corrupt_json_payload(parsed, mode=cfg.corrupt_mode)
             resp_content = json.dumps(corrupted).encode("utf-8")
-            injected_faults.append("corrupt_schema")
+            injected_faults.append(f"corrupt_schema:{cfg.corrupt_mode}")
         except Exception:
             pass
 

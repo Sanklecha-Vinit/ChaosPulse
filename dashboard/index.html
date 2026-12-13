@@ -115,7 +115,7 @@
     }
     .two-col {
       display: grid;
-      grid-template-columns: 1.1fr 1.4fr;
+      grid-template-columns: 1.25fr 1.25fr;
       gap: 18px;
     }
     @media (max-width: 900px) {
@@ -128,7 +128,7 @@
     }
     .control-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
       gap: 12px;
       margin-bottom: 14px;
     }
@@ -139,13 +139,13 @@
       font-size: 0.82rem;
       color: var(--muted);
     }
-    input[type="number"] {
+    input[type="number"], input[type="text"], select {
       padding: 8px 10px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--panel-alt);
       color: var(--text);
-      font-size: 0.9rem;
+      font-size: 0.88rem;
     }
     .checkbox-row {
       flex-direction: row;
@@ -307,6 +307,27 @@
             Error Rate (0.0 - 1.0)
             <input id="cfg-error-rate" type="number" min="0" max="1" step="0.1" value="0" />
           </label>
+          <label>
+            Error Status
+            <select id="cfg-error-status">
+              <option value="">Auto (503 / 429)</option>
+              <option value="503">503 Service Unavailable</option>
+              <option value="429">429 Too Many Requests</option>
+              <option value="502">502 Bad Gateway</option>
+              <option value="500">500 Internal Error</option>
+            </select>
+          </label>
+          <label>
+            Schema Mode
+            <select id="cfg-corrupt-mode">
+              <option value="drop_field">Drop Required Field</option>
+              <option value="wrong_type">Mutate Field Type</option>
+            </select>
+          </label>
+          <label>
+            Path Prefix Filter
+            <input id="cfg-path-prefix" type="text" placeholder="/api/cart (optional)" />
+          </label>
           <label class="checkbox-row">
             <input id="cfg-corrupt-schema" type="checkbox" />
             Corrupt Schema
@@ -331,6 +352,11 @@
             <span>HTTP 503</span>
             <div class="bar-track"><div class="bar-fill" id="bar-503" style="width:0%; background:#f87171"></div></div>
             <span id="cnt-503">0</span>
+          </div>
+          <div class="bar-row">
+            <span>HTTP 502 / 500</span>
+            <div class="bar-track"><div class="bar-fill" id="bar-502" style="width:0%; background:#fb7185"></div></div>
+            <span id="cnt-502">0</span>
           </div>
           <div class="bar-row">
             <span>HTTP 429</span>
@@ -377,11 +403,14 @@
     (function () {
       const cfgLatency = document.getElementById("cfg-latency");
       const cfgErrorRate = document.getElementById("cfg-error-rate");
+      const cfgErrorStatus = document.getElementById("cfg-error-status");
+      const cfgCorruptMode = document.getElementById("cfg-corrupt-mode");
+      const cfgPathPrefix = document.getElementById("cfg-path-prefix");
       const cfgCorrupt = document.getElementById("cfg-corrupt-schema");
       const cfgStatus = document.getElementById("cfg-status");
       let configDirty = false;
 
-      [cfgLatency, cfgErrorRate, cfgCorrupt].forEach((el) => {
+      [cfgLatency, cfgErrorRate, cfgErrorStatus, cfgCorruptMode, cfgPathPrefix, cfgCorrupt].forEach((el) => {
         el.addEventListener("input", () => { configDirty = true; });
         el.addEventListener("change", () => { configDirty = true; });
       });
@@ -420,6 +449,14 @@
         return `<span class="badge badge-ok">${code}</span>`;
       }
 
+      function classificationBadge(cls) {
+        if (cls === "UI_SELECTOR_DRIFT") return `<span class="badge badge-drift">${escapeHtml(cls)}</span>`;
+        if (cls === "RATE_LIMIT_FAULT" || cls === "LATENCY_SLA_BREACH") {
+          return `<span class="badge badge-warn">${escapeHtml(cls)}</span>`;
+        }
+        return `<span class="badge badge-err">${escapeHtml(cls)}</span>`;
+      }
+
       async function fetchMetrics() {
         const res = await fetch("/chaos/metrics");
         if (!res.ok) return;
@@ -452,12 +489,16 @@
         };
         setBar("bar-latency", "cnt-latency", faults.latency);
         setBar("bar-503", "cnt-503", faults.http_503);
+        setBar("bar-502", "cnt-502", (faults.http_502 || 0) + (faults.http_500 || 0));
         setBar("bar-429", "cnt-429", faults.http_429);
         setBar("bar-schema", "cnt-schema", faults.corrupt_schema);
 
         if (!configDirty && data.current_config) {
           cfgLatency.value = data.current_config.latency_ms ?? 0;
           cfgErrorRate.value = data.current_config.error_rate ?? 0;
+          cfgErrorStatus.value = data.current_config.error_status ? String(data.current_config.error_status) : "";
+          cfgCorruptMode.value = data.current_config.corrupt_mode || "drop_field";
+          cfgPathPrefix.value = data.current_config.target_path_prefix || "";
           cfgCorrupt.checked = Boolean(data.current_config.corrupt_schema);
         }
 
@@ -504,8 +545,7 @@
         container.innerHTML = analyses
           .slice(0, 5)
           .map((item) => {
-            const isDrift = item.classification === "UI Selector Drift";
-            const badgeClass = isDrift ? "badge-drift" : "badge-err";
+            const isDrift = item.classification === "UI_SELECTOR_DRIFT";
             const selectorInfo = isDrift
               ? `<div class="selector-pair">
                    <span>Broken: <code>${escapeHtml(item.broken_selector || "N/A")}</code></span>
@@ -521,7 +561,7 @@
                 <div class="report-header">
                   <strong>${escapeHtml(item.test_name || item.failure_id)}</strong>
                   <span>
-                    <span class="badge ${badgeClass}">${escapeHtml(item.classification)}</span>
+                    ${classificationBadge(item.classification)}
                     <span class="badge badge-ok">${escapeHtml(item.engine || "deterministic")}</span>
                   </span>
                 </div>
@@ -547,7 +587,10 @@
         const payload = {
           latency_ms: Math.max(0, parseInt(cfgLatency.value || "0", 10)),
           error_rate: Math.min(1, Math.max(0, parseFloat(cfgErrorRate.value || "0"))),
+          error_status: cfgErrorStatus.value ? parseInt(cfgErrorStatus.value, 10) : null,
           corrupt_schema: cfgCorrupt.checked,
+          corrupt_mode: cfgCorruptMode.value,
+          target_path_prefix: cfgPathPrefix.value.trim() || null,
         };
         const res = await fetch("/chaos/config", {
           method: "POST",

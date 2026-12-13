@@ -20,15 +20,24 @@ DEFAULT_PATCHES_DIR = REPO_ROOT / "artifacts" / "patches"
 DEFAULT_REPORT_PATH = REPO_ROOT / "artifacts" / "healer_report.json"
 
 INTERACTIVE_TAGS = {"button", "input", "a", "select", "textarea"}
-STOP_TOKENS = {"old", "new", "broken", "the", "and", "for", "with", "test", "page"}
+ALL_HTML_VOID_TAGS = {"input", "br", "hr", "img", "meta", "link"}
+STOP_TOKENS = {"old", "new", "broken", "the", "and", "for", "with", "test", "page", "xpath"}
+
+CLASSIFICATION_CONTRACT = "API_CONTRACT_VIOLATION"
+CLASSIFICATION_RATE_LIMIT = "RATE_LIMIT_FAULT"
+CLASSIFICATION_BACKEND_CHAOS = "BACKEND_CHAOS_FAULT"
+CLASSIFICATION_LATENCY_SLA = "LATENCY_SLA_BREACH"
+CLASSIFICATION_UI_DRIFT = "UI_SELECTOR_DRIFT"
+CLASSIFICATION_UNKNOWN = "UNKNOWN_FAILURE"
 
 
 class _DOMInteractiveParser(HTMLParser):
-    """Extract interactive HTML elements and their attributes/text."""
+    """Extract DOM elements and interactive candidates with attributes and text."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.elements: list[dict[str, Any]] = []
+        self.all_elements: list[dict[str, Any]] = []
         self._stack: list[dict[str, Any]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
@@ -43,15 +52,13 @@ class _DOMInteractiveParser(HTMLParser):
             "text_parts": [],
             "is_interactive": is_interactive,
         }
-        self._stack.append(entry)
-        if tag_lower in {"input"} and is_interactive:
-            self.elements.append(
-                {
-                    "tag": tag_lower,
-                    "attrs": attr_map,
-                    "text": "",
-                }
-            )
+        if tag_lower in ALL_HTML_VOID_TAGS:
+            elem = {"tag": tag_lower, "attrs": attr_map, "text": ""}
+            self.all_elements.append(elem)
+            if is_interactive:
+                self.elements.append(elem)
+        else:
+            self._stack.append(entry)
 
     def handle_data(self, data: str) -> None:
         if self._stack:
@@ -63,14 +70,14 @@ class _DOMInteractiveParser(HTMLParser):
         if not self._stack:
             return
         entry = self._stack.pop()
-        if entry["is_interactive"] and entry["tag"] != "input":
-            self.elements.append(
-                {
-                    "tag": entry["tag"],
-                    "attrs": entry["attrs"],
-                    "text": " ".join(entry["text_parts"]).strip(),
-                }
-            )
+        elem = {
+            "tag": entry["tag"],
+            "attrs": entry["attrs"],
+            "text": " ".join(entry["text_parts"]).strip(),
+        }
+        self.all_elements.append(elem)
+        if entry["is_interactive"]:
+            self.elements.append(elem)
 
 
 def _tokenize(text: str) -> set[str]:
@@ -79,26 +86,23 @@ def _tokenize(text: str) -> set[str]:
 
 
 def _extract_broken_selector(traceback_text: str, exception_message: str = "") -> Optional[str]:
-    """Extract the failing Playwright selector, prioritizing Playwright's call log."""
+    """Extract the failing Playwright CSS or XPath selector, prioritizing call logs."""
     search_targets = [exception_message, traceback_text] if exception_message else [traceback_text]
 
-    # 1. Highest priority: Playwright's explicit Call log line ("waiting for locator(...)")
     for text in search_targets:
-        match = re.search(r'waiting for locator\(\s*["\']([^"\']+)["\']\s*\)', text)
+        match = re.search(r'waiting for locator\(\s*["\'](.+?)["\']\s*\)', text)
         if match:
             return match.group(1)
 
-    # 2. Next priority: querySelector or locator() inside exception_message alone
     if exception_message:
         for pattern in (
-            r'locator\(\s*["\']([^"\']+)["\']\s*\)',
-            r'querySelector\(\s*["\']([^"\']+)["\']\s*\)',
+            r'locator\(\s*["\'](.+?)["\']\s*\)',
+            r'querySelector\(\s*["\'](.+?)["\']\s*\)',
         ):
             match = re.search(pattern, exception_message)
             if match:
                 return match.group(1)
 
-    # 3. Fallback: last locator() call in traceback (ignoring dynamic variable names like filter_selector)
     matches = re.findall(r'locator\(\s*["\']([^"\']+)["\']\s*\)', traceback_text)
     if matches:
         return matches[-1]
@@ -139,6 +143,55 @@ def _build_playwright_locator(element: dict[str, Any]) -> str:
     return tag
 
 
+def selector_exists_in_dom(dom_html: str, selector: str) -> bool:
+    """Verify whether a suggested CSS/Playwright locator matches at least one DOM element."""
+    if not dom_html or not selector:
+        return False
+    parser = _DOMInteractiveParser()
+    parser.feed(dom_html)
+    elements = parser.all_elements
+    if not elements:
+        return False
+
+    sel = selector.strip()
+    m_testid = re.fullmatch(r'\[data-testid=["\']([^"\']+)["\']\]', sel)
+    if m_testid:
+        target = m_testid.group(1)
+        return any(el["attrs"].get("data-testid") == target for el in elements)
+
+    if sel.startswith("#"):
+        target = sel[1:]
+        return any(el["attrs"].get("id") == target for el in elements)
+
+    m_aria = re.fullmatch(r'\[aria-label=["\']([^"\']+)["\']\]', sel)
+    if m_aria:
+        target = m_aria.group(1)
+        return any(el["attrs"].get("aria-label") == target for el in elements)
+
+    m_name = re.fullmatch(r'([a-zA-Z0-9_-]+)\[name=["\']([^"\']+)["\']\]', sel)
+    if m_name:
+        tag_target, name_target = m_name.group(1).lower(), m_name.group(2)
+        return any(
+            el["tag"] == tag_target and el["attrs"].get("name") == name_target
+            for el in elements
+        )
+
+    m_has_text = re.fullmatch(r'([a-zA-Z0-9_-]+):has-text\(["\']([^"\']+)["\']\)', sel)
+    if m_has_text:
+        tag_target, txt = m_has_text.group(1).lower(), m_has_text.group(2)
+        return any(el["tag"] == tag_target and txt in el.get("text", "") for el in elements)
+
+    m_class = re.fullmatch(r'([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)', sel)
+    if m_class:
+        tag_target, cls_target = m_class.group(1).lower(), m_class.group(2)
+        return any(
+            el["tag"] == tag_target and cls_target in el["attrs"].get("class", "").split()
+            for el in elements
+        )
+
+    return any(el["tag"] == sel.lower() for el in elements)
+
+
 def deterministic_dom_match(
     dom_html: str,
     broken_selector: str,
@@ -152,8 +205,10 @@ def deterministic_dom_match(
 
     selector_lower = broken_selector.lower()
     query_tokens = _tokenize(broken_selector) | _tokenize(test_name)
-    wants_button = any(tok in selector_lower for tok in ("btn", "button", "submit", "filter"))
-    wants_input = any(tok in selector_lower for tok in ("input", "search", "box", "field"))
+    wants_button = any(
+        tok in selector_lower for tok in ("btn", "button", "submit", "filter", "checkout")
+    )
+    wants_input = any(tok in selector_lower for tok in ("input", "search", "box", "field", "email"))
 
     best_score = -1.0
     best_locator: Optional[str] = None
@@ -179,7 +234,6 @@ def deterministic_dom_match(
         candidate_tokens = _tokenize(candidate_blob)
 
         score = 0.0
-        # Element intent alignment
         if wants_button and (
             tag == "button"
             or attrs.get("type", "").lower() == "submit"
@@ -192,26 +246,21 @@ def deterministic_dom_match(
         if wants_input and tag in {"input", "textarea"}:
             score += 3.0
 
-        # Token overlap between broken selector / test intent and DOM element
         overlap = query_tokens & candidate_tokens
         score += len(overlap) * 1.6
 
-        # Fuzzy sequence similarity against key identifiers
-        best_seq = max(
-            difflib.SequenceMatcher(None, selector_lower, candidate_part.lower()).ratio()
-            for candidate_part in (
-                attrs.get("data-testid", ""),
-                attrs.get("id", ""),
-                text,
-                attrs.get("class", ""),
+        parts = [attrs.get("data-testid", ""), attrs.get("id", ""), text, attrs.get("class", "")]
+        non_empty_parts = [p for p in parts if p]
+        best_seq = (
+            max(
+                difflib.SequenceMatcher(None, selector_lower, part.lower()).ratio()
+                for part in non_empty_parts
             )
-            if candidate_part
-        ) if any(
-            [attrs.get("data-testid"), attrs.get("id"), text, attrs.get("class")]
-        ) else 0.0
+            if non_empty_parts
+            else 0.0
+        )
         score += best_seq * 2.0
 
-        # Prefer resilient test hooks
         if attrs.get("data-testid"):
             score += 1.2
         elif attrs.get("id"):
@@ -234,61 +283,103 @@ def _classify_failure(
     meta: dict[str, Any],
     dom_html: str,
 ) -> tuple[str, str]:
-    """Classify failure as 'Backend/Chaos Fault' or 'UI Selector Drift'."""
+    """Classify failure into one of the canonical ChaosPulse root-cause categories."""
     tb_lower = traceback_text.lower()
+    exc_msg = str(meta.get("exception_message") or "")
+    combined_lower = f"{tb_lower}\n{exc_msg.lower()}"
     responses = meta.get("browser_responses") or []
     chaos_cfg = meta.get("chaos_config") or {}
 
-    backend_status_hit = any(
-        int(resp.get("status", 200)) >= 500 or int(resp.get("status", 200)) == 429
-        for resp in responses
-        if isinstance(resp, dict)
-    )
-    backend_traceback_hit = any(
-        needle in tb_lower
-        for needle in (
-            "validationerror",
-            "jsonschema",
-            "chaospulse injected fault",
-            "503",
-            "429",
-            "502",
-            "httperror",
-            "readtimeout",
-            "connecttimeout",
-            "connectionerror",
-        )
-    )
-
-    if backend_traceback_hit or backend_status_hit:
-        if "validationerror" in tb_lower or chaos_cfg.get("corrupt_schema"):
-            return (
-                "Backend/Chaos Fault",
-                "API contract validation failed because the backend/proxy returned a corrupted JSON schema.",
-            )
+    if not traceback_text.strip() and not exc_msg.strip() and not dom_html.strip():
         return (
-            "Backend/Chaos Fault",
-            "Upstream or proxy returned HTTP 5xx/429 fault or timed out under injected chaos conditions.",
+            CLASSIFICATION_UNKNOWN,
+            "Failure artifact directory contains empty or unreadable diagnostic files.",
         )
 
-    broken_selector = _extract_broken_selector(
-        traceback_text, str(meta.get("exception_message") or "")
+    # 1. API Contract Violation
+    if (
+        "validationerror" in combined_lower
+        or "jsonschema" in combined_lower
+        or "contract schema mismatch" in combined_lower
+        or bool(chaos_cfg.get("corrupt_schema"))
+    ):
+        return (
+            CLASSIFICATION_CONTRACT,
+            "API contract validation failed because the backend or proxy returned a schema violation.",
+        )
+
+    # 2. Rate Limit Fault (HTTP 429)
+    rate_limited = any(
+        isinstance(resp, dict) and int(resp.get("status", 200)) == 429
+        for resp in responses
     )
+    if rate_limited or any(
+        tok in combined_lower for tok in ("http_429", "http 429", " 429 ", "429 ==", "too many requests")
+    ):
+        return (
+            CLASSIFICATION_RATE_LIMIT,
+            "Upstream or proxy rejected requests with HTTP 429 Too Many Requests.",
+        )
+
+    # 3. Backend / Chaos Fault (HTTP 500/502/503/504 or connection failure)
+    upstream_5xx = any(
+        isinstance(resp, dict) and int(resp.get("status", 200)) >= 500
+        for resp in responses
+    )
+    backend_5xx_tokens = (
+        "chaospulse injected fault",
+        "http_503",
+        "http_502",
+        "http_500",
+        "http 503",
+        "http 502",
+        "http 500",
+        " 503 ",
+        " 502 ",
+        " 500 ",
+        "503 ==",
+        "502 ==",
+        "500 ==",
+        "503 service unavailable",
+        "502 bad gateway",
+        "httperror",
+        "connectionerror",
+        "upstream_unreachable",
+    )
+    if upstream_5xx or any(tok in combined_lower for tok in backend_5xx_tokens):
+        return (
+            CLASSIFICATION_BACKEND_CHAOS,
+            "Upstream or proxy returned HTTP 5xx fault or connection failure under chaos conditions.",
+        )
+
+    # 4. Latency SLA Breach
+    injected_latency = int(chaos_cfg.get("latency_ms", 0) or 0)
+    if any(
+        tok in combined_lower
+        for tok in ("readtimeout", "connecttimeout", "requests.exceptions.timeout", "sla breach")
+    ) or ("timeout" in combined_lower and injected_latency >= 500):
+        return (
+            CLASSIFICATION_LATENCY_SLA,
+            f"Request exceeded latency SLA / timeout threshold (injected latency_ms={injected_latency}).",
+        )
+
+    # 5. UI Selector Drift
+    broken_selector = _extract_broken_selector(traceback_text, exc_msg)
     if broken_selector and dom_html:
         return (
-            "UI Selector Drift",
+            CLASSIFICATION_UI_DRIFT,
             f"Playwright timed out waiting for selector '{broken_selector}', while the backend responded normally.",
         )
 
-    if "timeout" in tb_lower and dom_html:
+    if "timeout" in combined_lower and dom_html:
         return (
-            "UI Selector Drift",
-            "Playwright UI interaction timed out without upstream HTTP 5xx/429 errors.",
+            CLASSIFICATION_UI_DRIFT,
+            "Playwright UI interaction timed out without upstream HTTP errors or latency spike.",
         )
 
     return (
-        "Backend/Chaos Fault",
-        "Failure traceback indicates a non-selector assertion or backend contract/availability error.",
+        CLASSIFICATION_BACKEND_CHAOS,
+        "Failure traceback indicates a non-selector backend or assertion error.",
     )
 
 
@@ -422,14 +513,22 @@ def analyze_failure_dir(
     meta_path = failure_dir / "failure_meta.json"
     dom_path = failure_dir / "dom_snapshot.html"
 
-    traceback_text = traceback_path.read_text(encoding="utf-8") if traceback_path.exists() else ""
+    traceback_text = (
+        traceback_path.read_text(encoding="utf-8", errors="replace")
+        if traceback_path.exists()
+        else ""
+    )
     meta: dict[str, Any] = {}
     if meta_path.exists():
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            loaded = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                meta = loaded
         except Exception:
             meta = {}
-    dom_html = dom_path.read_text(encoding="utf-8") if dom_path.exists() else ""
+    dom_html = (
+        dom_path.read_text(encoding="utf-8", errors="replace") if dom_path.exists() else ""
+    )
 
     classification, root_cause = _classify_failure(traceback_text, meta, dom_html)
     test_name = meta.get("test_name") or failure_dir.name
@@ -449,11 +548,27 @@ def analyze_failure_dir(
         "unified_diff": None,
     }
 
-    if classification == "Backend/Chaos Fault":
-        result["recommended_action"] = (
-            "Verify backend health/schema contracts and ensure ChaosPulse fault rules are reset "
-            "or retries/circuit-breakers handle transient 503/429 responses."
-        )
+    if classification != CLASSIFICATION_UI_DRIFT:
+        if classification == CLASSIFICATION_CONTRACT:
+            result["recommended_action"] = (
+                "Inspect API response serializer and JSON schema contract; do NOT alter UI selectors."
+            )
+        elif classification == CLASSIFICATION_RATE_LIMIT:
+            result["recommended_action"] = (
+                "Implement exponential backoff / retry-after handling for HTTP 429 responses."
+            )
+        elif classification == CLASSIFICATION_LATENCY_SLA:
+            result["recommended_action"] = (
+                "Investigate upstream latency regressions or increase client timeout / circuit-breaker budgets."
+            )
+        elif classification == CLASSIFICATION_UNKNOWN:
+            result["recommended_action"] = (
+                "Re-run failing test with full diagnostic artifact capture enabled."
+            )
+        else:
+            result["recommended_action"] = (
+                "Verify backend health and reset ChaosPulse fault rules; do NOT modify UI selectors."
+            )
         return result
 
     broken_selector = (
@@ -472,7 +587,7 @@ def analyze_failure_dir(
     if gemini_key and dom_html and broken_selector:
         try:
             llm_out = _query_gemini_rest(gemini_key, traceback_text, broken_selector, dom_html)
-            if llm_out:
+            if llm_out and selector_exists_in_dom(dom_html, str(llm_out["suggested_selector"])):
                 suggested_selector = str(llm_out["suggested_selector"])
                 confidence = float(llm_out.get("confidence", 0.9))
                 llm_reason = str(llm_out.get("root_cause", ""))
@@ -483,7 +598,7 @@ def analyze_failure_dir(
     if suggested_selector is None and openai_key and dom_html and broken_selector:
         try:
             llm_out = _query_openai_rest(openai_key, traceback_text, broken_selector, dom_html)
-            if llm_out:
+            if llm_out and selector_exists_in_dom(dom_html, str(llm_out["suggested_selector"])):
                 suggested_selector = str(llm_out["suggested_selector"])
                 confidence = float(llm_out.get("confidence", 0.9))
                 llm_reason = str(llm_out.get("root_cause", ""))
@@ -496,6 +611,9 @@ def analyze_failure_dir(
             dom_html, broken_selector, test_name
         )
         engine = "deterministic-dom-matcher"
+
+    if suggested_selector and dom_html and not selector_exists_in_dom(dom_html, suggested_selector):
+        suggested_selector = None
 
     result["engine"] = engine
     result["suggested_selector"] = suggested_selector
